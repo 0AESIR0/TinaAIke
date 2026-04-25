@@ -56,6 +56,21 @@ def train():
 
     config = GPTConfig()
 
+    # Basit otomatik optimizasyon: eğer multi-GPU (ör. 2xT4) çalışıyorsan
+    # daha büyük `batch_size` ve daha küçük `grad_accum_steps` ile throughput artar.
+    # world_size burada bilinmiyor henüz; ama env'den alabiliriz.
+    world_size_env = int(os.environ.get('WORLD_SIZE', '1'))
+    if world_size_env > 1:
+        # conservative defaults for 2x T4: per-GPU batch 16, accum 4
+        if config.batch_size < 16:
+            config.batch_size = 16
+        if config.grad_accum_steps > 4:
+            config.grad_accum_steps = 4
+        # daha fazla iş parçacığı veri yükleme için
+        suggested_num_workers = 4
+    else:
+        suggested_num_workers = 0
+
     # ── Device ──────────────────────────────────────────────────────────────
     if torch.cuda.is_available():
         if distributed:
@@ -69,6 +84,14 @@ def train():
         if not distributed or dist.get_rank() == 0:
             print(f"🚀 GPU: {torch.cuda.get_device_name(0)}")
             print(f"   VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
+        # Basit bir CUDA testi: bazı environment'larda PyTorch ile GPU uyumsuz olabilir
+        # (ör. P100 ile prebuilt wheel uyumsuzluğu). Hata alırsak CPU'ya düş.
+        try:
+            torch.zeros(1, device=device)
+        except Exception as e:
+            if not distributed or dist.get_rank() == 0:
+                print("⚠️ CUDA test failed, falling back to CPU:", e)
+            device = torch.device("cpu")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
         print("🚀 Apple Silicon MPS")
@@ -89,17 +112,18 @@ def train():
         data_path, config.tokenizer_path, config.block_size, split="val"
     )
 
+    num_workers = suggested_num_workers if distributed else 0
     if distributed:
         train_sampler = DistributedSampler(train_dataset, shuffle=True)
         val_sampler = DistributedSampler(val_dataset, shuffle=False)
         train_loader = DataLoader(
             train_dataset, batch_size=config.batch_size,
-            sampler=train_sampler, num_workers=2,
+            sampler=train_sampler, num_workers=num_workers,
             pin_memory=True, drop_last=True
         )
         val_loader = DataLoader(
             val_dataset, batch_size=config.batch_size,
-            sampler=val_sampler, num_workers=2, drop_last=True
+            sampler=val_sampler, num_workers=num_workers, drop_last=True
         )
     else:
         train_loader = DataLoader(
